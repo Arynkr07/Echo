@@ -4,7 +4,7 @@
 
 ---
 
-## 🚀 Recent Architectural & UI Updates
+##  Recent Architectural & UI Updates
 
 In our latest development sprint, Echo transitioned from a local single-user utility into a **multi-tenant cloud-ready SaaS platform** with streamlined UX:
 
@@ -24,7 +24,7 @@ In our latest development sprint, Echo transitioned from a local single-user uti
 
 ---
 
-## 🏗️ System Architecture
+##  System Architecture
 
 Echo operates across three tightly integrated layers:
 
@@ -48,7 +48,7 @@ Echo operates across three tightly integrated layers:
 
 ---
 
-## 🛠️ Tech Stack
+##  Tech Stack
 
 | Layer | Technologies |
 | :--- | :--- |
@@ -59,7 +59,7 @@ Echo operates across three tightly integrated layers:
 
 ---
 
-## ⚙️ Environment Configuration
+##  Environment Configuration
 
 ### Backend (`backend/.env`)
 Create `backend/.env` using `backend/.env.example`:
@@ -85,7 +85,7 @@ NEXT_PUBLIC_BACKEND_URL="http://localhost:8000"
 
 ---
 
-## 🚦 Getting Started
+##  Getting Started
 
 ### 1. Start the WebSocket Server (Ingestion & STT)
 ```powershell
@@ -124,7 +124,7 @@ npm run dev
 
 ---
 
-## 📡 API & Protocol Reference
+##  API & Protocol Reference
 
 ### WebSocket Protocol (`ws://localhost:3001`)
 
@@ -168,7 +168,7 @@ All REST endpoints accept the `x-user-id` header for tenant isolation:
 
 ---
 
-## 🛡️ License & Privacy
+##  License & Privacy
 Echo is designed with privacy at its core:
 - Audio is captured client-side using native Chrome APIs without external third-party bot accounts joining calls.
 - Transcripts and summaries are strictly scoped to the authenticated user ID.
