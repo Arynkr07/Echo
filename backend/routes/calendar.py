@@ -70,7 +70,7 @@ async def calendar_upcoming(x_user_id: Optional[str] = Header(None)):
     if not calendar_service.is_connected(uid):
         return {"connected": False, "events": []}
     try:
-        events = calendar_service.get_upcoming_events(uid, max_results=6)
+        events = calendar_service.get_upcoming_events(uid, max_results=6, meetings_only=True)
         return {"connected": True, "events": events}
     except Exception as e:
         print(f"[Calendar] Upcoming fetch error: {e}")

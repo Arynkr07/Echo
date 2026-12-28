@@ -614,6 +614,19 @@ class EchoBackendTests(unittest.TestCase):
 
             # Deadline parsing & push action item endpoint
             self.assertEqual(str(calendar_service.parse_deadline_date("2026-12-30")), "2026-12-30")
+
+            # meetings_only filters out all-day non-meeting events (e.g. birthdays) and past events
+            fake_list_gcal = MagicMock()
+            fake_list_gcal.events.return_value.list.return_value.execute.return_value = {
+                "items": [
+                    {"id": "bday", "summary": "Happy birthday!", "start": {"date": "2027-07-31"}, "end": {"date": "2027-08-01"}},
+                    {"id": "past", "summary": "Yesterday Sync", "start": {"dateTime": "2020-01-01T10:00:00Z"}, "end": {"dateTime": "2020-01-01T11:00:00Z"}},
+                    {"id": "soon", "summary": "Sprint Planning", "start": {"dateTime": "2099-01-01T10:00:00Z"}, "end": {"dateTime": "2099-01-01T11:00:00Z"}, "hangoutLink": "https://meet.google.com/abc-defg-hij"},
+                ]
+            }
+            with patch.object(calendar_service, "_get_service", return_value=fake_list_gcal):
+                up_res = self.client.get("/api/calendar/upcoming", headers={"x-user-id": "cal-user"}).json()
+            self.assertEqual([ev["id"] for ev in up_res["events"]], ["soon"])
             meeting_service.create_meeting_with_id("cal-m1", user_id="cal-user")
             meeting_service.update_meeting_metadata("cal-m1", title="Capstone Architecture Review")
             meeting_service.save_ai_results(

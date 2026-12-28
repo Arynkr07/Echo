@@ -275,24 +275,50 @@ def get_upcoming_events(
     max_results: int = 8,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    meetings_only: bool = False,
 ) -> list[dict]:
     service = _get_service(user_id)
     if service is None:
         return []
 
-    t_min = window_start or (datetime.now(timezone.utc) - timedelta(minutes=15))
+    now = datetime.now(timezone.utc)
+    t_min = window_start or now
+    t_max = window_end or (t_min + timedelta(days=14))
     params: dict = {
         "calendarId":   "primary",
         "timeMin":      t_min.isoformat(),
+        "timeMax":      t_max.isoformat(),
         "singleEvents": True,
         "orderBy":      "startTime",
-        "maxResults":   max_results,
+        "maxResults":   max(max_results, 20) if meetings_only else max_results,
     }
-    if window_end is not None:
-        params["timeMax"] = window_end.isoformat()
 
     res = service.events().list(**params).execute()
-    return [_parse_event(ev) for ev in res.get("items", [])]
+    events = [_parse_event(ev) for ev in res.get("items", [])]
+
+    if meetings_only:
+        filtered: list[dict] = []
+        for ev in events:
+            start_val = ev.get("start") or ""
+            # Skip all-day calendar clutter (birthdays/holidays) unless it carries a Meet link
+            if "T" not in start_val and not ev.get("meet_url"):
+                continue
+            # Skip events that have already ended
+            if ev.get("end") and "T" in str(ev["end"]):
+                try:
+                    ev_end = datetime.fromisoformat(str(ev["end"]).replace("Z", "+00:00"))
+                    if ev_end.tzinfo is None:
+                        ev_end = ev_end.replace(tzinfo=timezone.utc)
+                    if ev_end < now:
+                        continue
+                except Exception:
+                    pass
+            filtered.append(ev)
+            if len(filtered) >= max_results:
+                break
+        return filtered
+
+    return events[:max_results]
 
 
 def _extract_meet_code(url: str) -> str:
