@@ -15,11 +15,17 @@ let recording          = false;
 let meetingId          = null;
 let targetTabId        = null;
 let recordingStartTime = null;   // ms timestamp — survives popup open/close
-let ws                 = null;
+let currentSpeaker        = 'unknown';
+let chunkSpeakerCandidate = null;
+let ws                    = null;
 let wsReady            = false;
 let pendingChunks      = [];
+let screenCaptureTimer = null;
+let screenInitialTimer = null;
+let lastScreenSig      = null;
 
-const BACKEND_WS_URL = 'ws://localhost:3001';
+const BACKEND_WS_URL    = 'ws://localhost:3001';
+const SCREEN_CAPTURE_MS = 18000;
 
 let userId = "anonymous";
 
@@ -51,7 +57,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return true;
 
         case 'AUDIO_CHUNK':
-            handleAudioChunk(message.chunk, message.mimeType);
+            handleAudioChunk(message.chunk, message.mimeType, message.durationSec);
             sendResponse({ received: true });
             return false;
 
@@ -111,8 +117,10 @@ async function startCapture() {
         throw new Error('Please join a meeting room first (not the Google Meet home page).');
     }
 
-    targetTabId = tab.id;
-    meetingId   = generateMeetingId();
+    targetTabId           = tab.id;
+    meetingId             = generateMeetingId();
+    currentSpeaker        = 'unknown';
+    chunkSpeakerCandidate = null;
 
     console.log('[BG] Starting capture | meeting:', meetingId, '| tab:', targetTabId);
 
@@ -135,6 +143,7 @@ async function startCapture() {
 
     recording          = true;
     recordingStartTime = Date.now();
+    startScreenCapture();
     console.log('[BG] Recording started ✓');
 }
 
@@ -142,6 +151,8 @@ async function startCapture() {
 async function stopCapture() {
 
     if (!recording) return;
+
+    stopScreenCapture();
 
     // Stop audio recorder in offscreen
     try {
@@ -158,26 +169,36 @@ async function stopCapture() {
     // Notify backend
     wsSend({ type: 'meeting_end', meetingId });
 
-    recording          = false;
-    meetingId          = null;
-    targetTabId        = null;
-    recordingStartTime = null;
+    recording             = false;
+    meetingId             = null;
+    targetTabId           = null;
+    recordingStartTime    = null;
+    currentSpeaker        = 'unknown';
+    chunkSpeakerCandidate = null;
 
     console.log('[BG] Recording stopped ✓');
 }
 
 // ── Audio / Speaker handlers ──────────────────────────────────
-function handleAudioChunk(base64Audio, mimeType) {
+function handleAudioChunk(base64Audio, mimeType, durationSec) {
+    const speaker = chunkSpeakerCandidate || currentSpeaker || 'unknown';
+    chunkSpeakerCandidate = null;
     wsSend({
-        type:      'audio_chunk',
+        type:        'audio_chunk',
         meetingId,
-        timestamp: new Date().toISOString(),
-        audio:     base64Audio,
-        mimeType:  mimeType || 'audio/webm'
+        timestamp:   new Date().toISOString(),
+        durationSec: durationSec || 6.0,
+        speaker,
+        audio:       base64Audio,
+        mimeType:    mimeType || 'audio/webm'
     });
 }
 
 function handleSpeakerUpdate(speaker, timestamp) {
+    if (speaker && speaker.trim()) {
+        currentSpeaker        = speaker.trim();
+        chunkSpeakerCandidate = currentSpeaker;
+    }
     wsSend({ type: 'speaker_update', meetingId, speaker, timestamp });
 }
 
@@ -217,6 +238,7 @@ function connectWebSocket() {
             ws      = null;
             if (recording) {
                 recording = false;
+                stopScreenCapture();
                 console.warn('[BG] WS closed mid-recording. Stopped.');
             }
         };
@@ -273,4 +295,70 @@ async function ensureOffscreenDocument() {
     await new Promise(resolve => setTimeout(resolve, 500));
 
     console.log('[BG] Offscreen document created ✓');
+}
+
+// ── Screen-Share OCR Frame Capture ────────────────────────────
+function frameSignature(base64) {
+    const lenBucket = Math.round(base64.length / 4096);
+    let sample = '';
+    const start = Math.floor(base64.length * 0.2);
+    const span  = Math.floor(base64.length * 0.6);
+    const step  = Math.max(1, Math.floor(span / 16));
+    for (let i = 0; i < 16; i++) {
+        sample += base64.slice(start + i * step, start + i * step + 4);
+    }
+    return `${lenBucket}:${sample}`;
+}
+
+async function captureMeetScreen() {
+    if (!recording || !targetTabId || !meetingId) return;
+    try {
+        const tab = await chrome.tabs.get(targetTabId);
+        // Only capture while the Meet tab itself is visible (never private tabs)
+        if (!tab || !tab.active || !tab.url?.startsWith('https://meet.google.com/')) {
+            return;
+        }
+        const win = await chrome.windows.get(tab.windowId);
+        if (!win || win.state === 'minimized') return;
+
+        const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+            format:  'jpeg',
+            quality: 65,
+        });
+        if (!dataUrl || !dataUrl.includes(',')) return;
+
+        const base64 = dataUrl.split(',')[1];
+        const sig = frameSignature(base64);
+        if (sig === lastScreenSig) return;
+        lastScreenSig = sig;
+
+        wsSend({
+            type:      'screen_frame',
+            meetingId,
+            timestamp: new Date().toISOString(),
+            image:     base64,
+            mimeType:  'image/jpeg',
+        });
+    } catch (e) {
+        console.debug('[BG] Screen capture skipped:', e.message);
+    }
+}
+
+function startScreenCapture() {
+    stopScreenCapture();
+    lastScreenSig = null;
+    screenInitialTimer = setTimeout(captureMeetScreen, 4000);
+    screenCaptureTimer = setInterval(captureMeetScreen, SCREEN_CAPTURE_MS);
+}
+
+function stopScreenCapture() {
+    if (screenInitialTimer) {
+        clearTimeout(screenInitialTimer);
+        screenInitialTimer = null;
+    }
+    if (screenCaptureTimer) {
+        clearInterval(screenCaptureTimer);
+        screenCaptureTimer = null;
+    }
+    lastScreenSig = null;
 }

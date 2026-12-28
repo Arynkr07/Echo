@@ -15,11 +15,17 @@ Endpoints:
 
 from datetime import datetime
 from fastapi import APIRouter, HTTPException, BackgroundTasks, Header
+from pydantic import BaseModel
 from typing import Optional
 import services.meeting_service as meeting_service
 import services.llm_service as llm_service
+import services.rag_service as rag_service
 
 router = APIRouter(tags=["meeting"])
+
+
+class ActionToggleRequest(BaseModel):
+    done: Optional[bool] = None
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -80,11 +86,13 @@ async def get_meeting(meeting_id: str, x_user_id: Optional[str] = Header(None)):
         raise HTTPException(status_code=404, detail="Meeting not found or unauthorized")
     return {
         "id":                  meeting["id"],
+        "title":               meeting.get("title"),
         "status":              meeting["status"],
         "started_at":          meeting["started_at"],
         "ended_at":            meeting["ended_at"],
         "summary":             meeting["summary"],
         "decisions":           meeting["decisions"],
+        "screen_notes":        meeting.get("screen_notes") or [],
         "action_items":        meeting["action_items"],
         "transcript_segments": len(meeting.get("transcript", []))
     }
@@ -121,6 +129,7 @@ async def get_transcript(meeting_id: str, x_user_id: Optional[str] = Header(None
         "language_probability": first.get("language_probability"),
         "segment_count":        len(transcript),
         "segments":             segments,
+        "screen_notes":         meeting.get("screen_notes") or [],
     }
 
 
@@ -145,21 +154,32 @@ async def get_summary(meeting_id: str, x_user_id: Optional[str] = Header(None)):
                     "title": item.get("task", ""),
                     "owner": item.get("owner", ""),
                     "due":   item.get("deadline") or "TBD",
-                    "done":  False,
+                    "done":  bool(item.get("done", False)),
                 }
                 for idx, item in enumerate(action_items)
             ],
         }
 
+    # While recording is active, avoid calling Gemini prematurely on partial chunks
+    if meeting.get("status") == "active":
+        return {
+            "meeting_id": meeting_id,
+            "status":     "active",
+            "summary":    None,
+            "decisions":  [],
+            "actions":    [],
+        }
+
     # Run analysis now (synchronously — user is waiting)
     transcript = meeting_service.get_transcript(meeting_id)
-    if not transcript:
+    screen_notes = meeting.get("screen_notes") or []
+    if not transcript and not screen_notes:
         raise HTTPException(
             status_code=400,
             detail="No transcript available yet. Wait for audio to be transcribed."
         )
 
-    result = llm_service.analyse_meeting(transcript)
+    result = llm_service.analyse_meeting(transcript or [], screen_notes=screen_notes)
     meeting_service.save_ai_results(
         meeting_id,
         result["summary"],
@@ -167,6 +187,17 @@ async def get_summary(meeting_id: str, x_user_id: Optional[str] = Header(None)):
         result["action_items"],
         result.get("sentiment_score", 50)
     )
+    try:
+        rag_service.index_meeting(
+            meeting_id,
+            user_id=meeting.get("user_id", "anonymous"),
+            transcript=transcript or [],
+            summary=result["summary"],
+            decisions=result["decisions"],
+            screen_notes=screen_notes,
+        )
+    except Exception as e:
+        print(f"[Meeting] RAG indexing warning for {meeting_id}: {e}")
 
     return {
         "meeting_id": meeting_id,
@@ -185,13 +216,35 @@ async def get_summary(meeting_id: str, x_user_id: Optional[str] = Header(None)):
     }
 
 
+@router.patch("/api/meeting/{meeting_id}/actions/{action_id}")
+async def update_action_item(
+    meeting_id: str,
+    action_id: int,
+    body: ActionToggleRequest,
+    x_user_id: Optional[str] = Header(None),
+):
+    """Toggle or set the completion state of an action item (1-indexed id)."""
+    updated = meeting_service.toggle_action_item(
+        meeting_id,
+        action_index=action_id - 1,
+        done=body.done,
+        user_id=x_user_id,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Meeting or action item not found")
+    return {
+        "meeting_id": meeting_id,
+        "id":         action_id,
+        "done":       bool(updated.get("done", False)),
+    }
+
+
 # ─── Metrics ──────────────────────────────────────────────────────────────────
 
 @router.get("/api/metrics")
-async def get_metrics():
-    """Compute real aggregate stats from the meetings database for the dashboard."""
-    all_meetings = meeting_service.list_meetings()
-    all_full     = [meeting_service.get_meeting(m["id"]) for m in all_meetings]
+async def get_metrics(x_user_id: Optional[str] = Header(None)):
+    """Compute real aggregate stats for the current user's meetings."""
+    all_full = meeting_service.list_meetings_full(user_id=x_user_id)
 
     total_meetings = len(all_full)
 
@@ -199,22 +252,24 @@ async def get_metrics():
     transcribed = sum(1 for m in all_full if m and m.get("transcript"))
     transcribed_pct = round((transcribed / total_meetings * 100) if total_meetings else 0)
 
-    # Flatten all action items
+    # Flatten all action items and compute real completion percentage
     all_actions = [
         item
         for m in all_full if m
         for item in (m.get("action_items") or [])
     ]
     total_actions = len(all_actions)
+    completed_actions = sum(1 for item in all_actions if item.get("done"))
+    completed_pct = round((completed_actions / total_actions * 100) if total_actions else 0)
 
-    # Average meeting length in minutes (from started_at → ended_at)
+    # Average meeting length in minutes (normalize naive/aware ISO timestamps before diffing)
     durations = []
     for m in all_full:
         if m and m.get("started_at") and m.get("ended_at"):
             try:
-                start = datetime.fromisoformat(m["started_at"])
-                end   = datetime.fromisoformat(m["ended_at"])
-                durations.append((end - start).total_seconds() / 60)
+                start = datetime.fromisoformat(m["started_at"].replace("Z", "+00:00")).replace(tzinfo=None)
+                end   = datetime.fromisoformat(m["ended_at"].replace("Z", "+00:00")).replace(tzinfo=None)
+                durations.append(max(0.0, (end - start).total_seconds() / 60))
             except Exception:
                 pass
     avg_length_min = round(sum(durations) / len(durations)) if durations else 0
@@ -222,19 +277,38 @@ async def get_metrics():
     # Hours saved: assume ~30 min saved per transcribed meeting (no manual note-taking)
     hours_saved = round(transcribed * 0.5, 1)
 
-    # Average Sentiment Score
+    # Average Sentiment Score (0 if no meetings yet)
     sentiments = [m.get("sentiment_score") for m in all_full if m and m.get("sentiment_score") is not None]
-    avg_sentiment = round(sum(sentiments) / len(sentiments)) if sentiments else 50
+    avg_sentiment = round(sum(sentiments) / len(sentiments)) if sentiments else 0
+
+    # Real team engagement based on speaker diversity and turn balance per transcribed meeting
+    engagement_scores = []
+    for m in all_full:
+        segs = (m or {}).get("transcript") or []
+        if not segs:
+            continue
+        counts: dict[str, int] = {}
+        for seg in segs:
+            spk = (seg.get("speaker") or "unknown").strip()
+            if spk.lower() != "unknown":
+                counts[spk] = counts.get(spk, 0) + 1
+        if len(counts) >= 2:
+            total_named = sum(counts.values())
+            max_share = max(counts.values()) / total_named
+            engagement_scores.append(min(100, round(50 + (1.0 - max_share) * 100)))
+        else:
+            engagement_scores.append(min(45, len(segs) * 15))
+    team_engagement_pct = round(sum(engagement_scores) / len(engagement_scores)) if engagement_scores else 0
 
     return {
         "totalMeetings":          total_meetings,
         "transcribedPercent":     transcribed_pct,
         "totalActions":           total_actions,
-        "completedPercent":       0,      # requires task persistence — placeholder
+        "completedPercent":       completed_pct,
         "avgLengthMin":           avg_length_min,
         "hoursSaved":             hours_saved,
         "sentimentPercent":       avg_sentiment,
-        "teamEngagementPercent":  84,     # placeholder until diarization is added
+        "teamEngagementPercent":  team_engagement_pct,
     }
 
 
@@ -252,6 +326,15 @@ def _run_ai_analysis(meeting_id: str, transcript: list):
             result["action_items"],
             result.get("sentiment_score", 50)
         )
+        try:
+            rag_service.index_meeting(
+                meeting_id,
+                transcript=transcript,
+                summary=result["summary"],
+                decisions=result["decisions"],
+            )
+        except Exception as e:
+            print(f"[Meeting] RAG indexing warning for {meeting_id}: {e}")
         print(f"[Meeting] AI analysis done for {meeting_id}")
     except Exception as e:
         print(f"[Meeting] AI analysis failed for {meeting_id}: {e}")

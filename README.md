@@ -1,79 +1,111 @@
 # Echo — Real-Time Meeting Intelligence Platform
 
-> Transform your meetings with **ECHO**: a lightweight, privacy-focused workspace intelligence tool that captures live Google Meet discussions to deliver speaker-attributed real-time transcripts and structured AI takeaways.
+> **Echo** is a lightweight, bot-free meeting intelligence platform that silently captures Google Meet audio and shared screens via a Chrome Extension (Manifest V3) to deliver live speaker-attributed transcripts, structured AI summaries, persistent action items, Google Calendar sync, and cross-meeting RAG search.
 
 ---
 
-##  Recent Architectural & UI Updates
+## Core Capabilities
 
-In our latest development sprint, Echo transitioned from a local single-user utility into a **multi-tenant cloud-ready SaaS platform** with streamlined UX:
+### 1. Bot-Free Live Capture & Real-Time Transcription
+- **Zero Roster Footprint**: Uses `chrome.tabCapture` + an Offscreen Document (`extension/offscreen/offscreen.js`) with `AudioContext` passthrough (so you still hear the call cleanly) and Echo Cancellation disabled on the tab stream so remote WebRTC voices are captured clearly.
+- **Live Streaming Pipeline**: Streams self-contained 6-second WebM/Opus chunks over WebSocket (`ws://localhost:3001`) into a per-session FIFO worker in `backend/extension_ws.py`, transcribing live via **Groq Cloud Whisper** (`whisper-large-v3-turbo`, with `faster-whisper` local fallback) while tracking exact decoded audio offsets.
+- **No On-Page Meet Clutter**: Keeps Google Meet clean with zero injected floating widgets (`extension/content/content.js`).
 
-### 1. UI & Navigation Cleanup
-- **Focused Product Experience**: Stripped all GitHub repository links, star buttons, and external redirects from the landing page (`frontend/app/page.tsx`) and dashboard header/sidebar to keep the UI clean, distraction-free, and enterprise-ready.
-- **Developer Guide Overhaul**: Completely redesigned `frontend/app/developer/page.tsx` into a guided 5-step visual walkthrough for loading the unpacked Chrome extension, checking environment dependencies, and understanding the audio streaming pipeline.
+### 2. Hybrid Speaker Attribution (DOM + Acoustic Diarization)
+- **Live Google Meet DOM Telemetry**: Samples active speaker tiles in Google Meet and timestamps speaker transitions across each chunk (`speaker_update` + `audio_chunk.speaker`).
+- **Post-Call PyAnnote Refinement (`backend/services/diarization_service.py`)**: Optionally runs `pyannote/speaker-diarization-3.1` (`pyannote.audio 4.2.0`) over assembled 16kHz session PCM WAV audio when `HF_TOKEN` is configured, propagating real DOM speaker names onto `"unknown"` clusters and labeling unrecognized speakers (`Speaker 1`, `Speaker 2`, ...).
 
-### 2. Dashboard Enhancements
-- **Live Meeting State Integrity**: Dashboard polling now strictly verifies `status === "active"` before mounting live transcript feeds, preventing past or ended meetings from lingering as "Live".
-- **Inline Profile Customization**: Added interactive inline editing to the dashboard greeting (`Good morning, <User> 👋`), persisting custom display names to local storage across sessions.
-- **Meeting History Route (`/dashboard/history`)**: Built a dedicated history interface accessible via the sidebar clock icon (🕒). Users can browse previous meetings and inspect AI summaries, key decisions, and action items in a master-detail split view.
+### 3. Multimodal Screen-Share OCR
+- **Privacy-Guarded Frame Capture (`extension/background/background.js`)**: Periodically captures visible frames via `chrome.tabs.captureVisibleTab` **only while the active Google Meet tab is in focus**, skipping unchanged frames via lightweight signatures.
+- **Gemini Vision Extraction (`backend/services/vision_service.py`)**: Sends frames to `gemini-2.5-flash` to extract slide titles, code, diagrams, and metrics while filtering out empty webcam tiles and Meet UI chrome. Extracted `screen_notes` feed into summaries, Q&A, RAG indexing, and dedicated **Screen OCR** tabs on Dashboard and History.
 
-### 3. "Zero-Config" Multi-Tenant SaaS Architecture
-- **Silent Dashboard Sync (`dashboard-sync.js`)**: Automatically syncs the authenticated Firebase UID from the Next.js web application to the Chrome Extension via content script messaging. Users never need to generate API tokens or log in twice.
-- **Extension Background Relay (`background.js`)**: Stores the synced user ID and dispatches it in the `meeting_start` WebSocket handshake payload to the backend.
-- **Tenant Isolation (`backend/services/meeting_service.py` & `backend/routes/meeting.py`)**: All database operations, transcripts, summaries, and metrics are isolated by user ID via `x-user-id` headers and session state, ensuring full data privacy across multi-user environments.
+### 4. Supabase PostgreSQL + Cross-Meeting `pgvector` RAG
+- **Multi-Tenant Persistence (`backend/services/meeting_service.py` & `backend/supabase/schema.sql`)**: Stores meetings, transcript segments, persisted action-item completion states, `screen_notes`, vector chunks, and OAuth integrations in Supabase PostgreSQL (with automatic `backend/meetings_db.json` fallback when Supabase credentials are unset), isolated by Firebase UID (`x-user-id`).
+- **Single-Meeting & Cross-Meeting Q&A (`backend/services/rag_service.py`)**:
+  - **Ask Your Meeting**: Query any single recording from Dashboard or History with speaker + timestamp citations.
+  - **Ask Across All Meetings**: Automatically embeds dialogue windows, `screen_notes`, and summaries into `public.meeting_chunks` (`vector(768)` via `models/gemini-embedding-001`) and searches across all your past meetings using `match_meeting_chunks` cosine similarity with clickable meeting citations.
+
+### 5. Google Calendar Sync & Executive Dashboard
+- **Google Calendar Integration (`backend/services/calendar_service.py` & `backend/routes/calendar.py`)**: OAuth2 connect/disconnect, upcoming Meet schedule view, automatic resolution of meeting titles and attendee rosters from matching Google Meet links, and one-click **`+ Cal`** action-item export to Google Calendar.
+- **Next.js 16 Dashboard (`frontend/`)**:
+  - Silent Firebase UID sync from `localhost:3000` to the extension (`extension/content/dashboard-sync.js`).
+  - Live transcript monitor, **Summary / Decisions / Actions / Screen OCR** tabs, persistent task checkboxes, dark/light themes, profile rename/sign-out menu (`AppShell.tsx`), and full **History** archive (`/dashboard/history`) with meeting deletion.
 
 ---
 
-##  System Architecture
+## System Architecture
 
-Echo operates across three tightly integrated layers:
-
+```text
+┌──────────────────────────────────────┐          WebSocket (Port 3001)         ┌────────────────────────────────────────┐
+│       Chrome Extension (MV3)         │  ───────────────────────────────────►  │         extension_ws.py (WS)           │
+│ - Tab Audio Capture (6s Offscreen)   │  meeting_start / audio_chunk /         │ - Per-Session FIFO Live Transcription  │
+│ - DOM Active Speaker Watcher         │  speaker_update / screen_frame         │ - Groq Whisper + PyAnnote Diarization  │
+│ - captureVisibleTab Screen OCR       │                                        │ - Gemini Vision OCR & 2.5 Flash Notes  │
+│ - Silent Firebase UID Sync           │  ◄───────────────────────────────────  │ - pgvector Indexing & Calendar Match   │
+└──────────────────────────────────────┘   status / transcript_update / ai /    └───────────────────┬────────────────────┘
+                                                       screen_update                                │
+                                                                                                    ▼
+┌──────────────────────────────────────┐           REST API (Port 8000)         ┌────────────────────────────────────────┐
+│       Next.js 16 Dashboard           │  ───────────────────────────────────►  │          FastAPI (main.py)             │
+│ - Firebase Auth & Profile Menu       │       Headers: { x-user-id: uid }      │ - User-Isolated CRUD, Tasks & Delete   │
+│ - Live Transcript & Screen OCR Tabs  │                                        │ - Single & Cross-Meeting RAG Q&A       │
+│ - Ask Meeting & Cross-Meeting Search │  ◄───────────────────────────────────  │ - Google Calendar OAuth & Event Push   │
+│ - History Archive & Calendar Panel   │   Transcripts / Notes / Metrics / RAG  │ - Supabase PostgreSQL (+ JSON Fallback)│
+└──────────────────────────────────────┘                                        └────────────────────────────────────────┘
 ```
-┌──────────────────────────────────────┐          WebSocket (Port 3001)         ┌──────────────────────────────────────┐
-│       Chrome Extension (MV3)         │  ───────────────────────────────────►  │        extension_ws.py (WS)          │
-│ - Tab Audio Capture via Offscreen    │  Payload: { meetingId, userId, ... }   │ - Session Management & Isolation     │
-│ - DOM Speaker Detection              │                                        │ - Groq Whisper Large-v3 STT          │
-│ - Floating Overlay Subtitles         │  ◄───────────────────────────────────  │ - Real-Time Transcript Broadcast     │
-│ - Silent User ID Sync Script         │        Live Subtitles / Status         └──────────────────┬───────────────────┘
-└──────────────────────────────────────┘                                                           │
-                                                                                                   │ Meeting Data & Transcripts
-                                                                                                   ▼
-┌──────────────────────────────────────┐           REST API (Port 8000)         ┌──────────────────────────────────────┐
-│       Next.js 16 Dashboard           │  ───────────────────────────────────►  │         FastAPI (main.py)            │
-│ - Firebase Authentication            │       Headers: { x-user-id: uid }      │ - User-Isolated Meeting CRUD         │
-│ - Real-Time Transcript Monitor       │  ◄───────────────────────────────────  │ - Gemini 2.5 Flash Intelligence      │
-│ - Meeting History (/dashboard/history)│       Transcripts / Summaries / Tasks  │ - In-Meeting Q&A Engine & Metrics    │
-└──────────────────────────────────────┘                                        └──────────────────────────────────────┘
-```
 
 ---
 
-##  Tech Stack
+## Tech Stack
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Frontend** | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS, Lucide Icons, Firebase Auth |
-| **Chrome Extension** | Manifest V3, Web Audio API, TabCapture API, Offscreen Documents, WebSockets |
-| **Backend Services** | FastAPI, Python 3.10+, Uvicorn, WebSockets |
-| **AI / ML Pipeline** | Groq Cloud API (`whisper-large-v3`), Google Gemini (`gemini-2.5-flash`), PyAnnote Diarization (Roadmap) |
+| **Frontend** | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS, Firebase Auth |
+| **Chrome Extension** | Manifest V3, Web Audio API, `tabCapture`, `captureVisibleTab`, Offscreen Documents, WebSockets |
+| **Backend Services** | FastAPI, Python 3.12, Uvicorn, WebSockets, `google-api-python-client` |
+| **Database & Vectors** | Supabase PostgreSQL 17 + `pgvector` (`vector(768)` HNSW cosine index), local JSON fallback |
+| **AI / ML Pipeline** | Groq Cloud Whisper (`whisper-large-v3-turbo` / local `faster-whisper`), Google Gemini (`gemini-2.5-flash` text & vision, `models/gemini-embedding-001`), PyAnnote (`pyannote/speaker-diarization-3.1`) |
 
 ---
 
-##  Environment Configuration
+## Environment Configuration
 
-### Backend (`backend/.env`)
-Create `backend/.env` using `backend/.env.example`:
-```bash
-# Google AI Studio API Key (Summary, Key Decisions, Action Items, Q&A)
-GEMINI_API_KEY=your_gemini_api_key_here
+### 1. Supabase Schema Setup
+Run [`backend/supabase/schema.sql`](backend/supabase/schema.sql) inside your Supabase SQL Editor to enable `pgvector` (`extensions.vector`) and create `meetings`, `transcript_segments`, `action_items`, `meeting_chunks`, `match_meeting_chunks`, and `user_integrations`.
 
-# Groq API Key (Ultra-fast Whisper Large-v3 Speech-to-Text)
-GROQ_API_KEY=your_groq_api_key_here
+*(Optional)* If migrating old local JSON recordings:
+```powershell
+cd backend
+.\venv\Scripts\python.exe scripts/migrate_json_to_supabase.py
 ```
 
-### Frontend (`frontend/.env.local`)
-Create `frontend/.env.local`:
-```bash
+### 2. Backend (`backend/.env`)
+Copy [`backend/.env.example`](backend/.env.example) to `backend/.env`:
+```ini
+# Required for summaries, Q&A, embeddings, and Vision screen OCR
+GEMINI_API_KEY=your_gemini_api_key_here
+
+# Required for ultra-fast Groq Whisper STT (falls back to local faster-whisper if omitted)
+GROQ_API_KEY=your_groq_api_key_here
+
+# Supabase PostgreSQL + pgvector (falls back to backend/meetings_db.json if omitted)
+SUPABASE_URL=https://your-project-ref.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key_here
+
+# Optional: Hugging Face token for PyAnnote post-call acoustic diarization
+# Accept terms at https://huggingface.co/pyannote/speaker-diarization-3.1
+HF_TOKEN=your_huggingface_token_here
+
+# Optional: Google Cloud OAuth2 Web App credentials for Google Calendar Sync
+GOOGLE_CLIENT_ID=your_google_oauth_client_id
+GOOGLE_CLIENT_SECRET=your_google_oauth_client_secret
+GOOGLE_CALENDAR_REDIRECT_URI=http://localhost:8000/api/calendar/callback
+FRONTEND_URL=http://localhost:3000
+```
+
+### 3. Frontend (`frontend/.env.local`)
+Copy [`frontend/.env.example`](frontend/.env.example) to `frontend/.env.local`:
+```ini
 NEXT_PUBLIC_FIREBASE_API_KEY="your_firebase_api_key"
 NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN="your_project.firebaseapp.com"
 NEXT_PUBLIC_FIREBASE_PROJECT_ID="your_project_id"
@@ -85,9 +117,9 @@ NEXT_PUBLIC_BACKEND_URL="http://localhost:8000"
 
 ---
 
-##  Getting Started
+## Getting Started
 
-### 1. Start the WebSocket Server (Ingestion & STT)
+### 1. Install Backend Dependencies & Start WebSocket Server (Port 3001)
 ```powershell
 cd backend
 python -m venv venv
@@ -95,80 +127,74 @@ python -m venv venv
 pip install -r requirements.txt
 python extension_ws.py
 ```
-*Listens on `ws://localhost:3001`.*
 
-### 2. Start the FastAPI REST Server
+### 2. Start the FastAPI REST Server (Port 8000)
 In a new terminal:
 ```powershell
 cd backend
 .\venv\Scripts\activate
 uvicorn main:app --port 8000 --reload
 ```
-*API available at `http://localhost:8000` (docs at `http://localhost:8000/docs`).*
+Interactive API docs: `http://localhost:8000/docs`
 
-### 3. Start the Next.js Frontend
+### 3. Start the Next.js Frontend (Port 3000)
 In a new terminal:
 ```powershell
 cd frontend
 npm install
 npm run dev
 ```
-*Dashboard available at `http://localhost:3000`.*
 
-### 4. Install the Chrome Extension
-1. Open Google Chrome and navigate to `chrome://extensions/`.
-2. Toggle on **Developer mode** (top right corner).
-3. Click **Load unpacked** and select the `Echo/extension` folder.
-4. Log into `http://localhost:3000` — your user ID is automatically synced to the extension.
-5. Join any Google Meet session (`https://meet.google.com/...`) and click the Echo extension icon to begin recording!
+### 4. Load the Chrome Extension
+1. Open Chrome and go to `chrome://extensions/`.
+2. Enable **Developer mode** (top right).
+3. Click **Load unpacked** and select `Echo/extension`.
+4. Sign into `http://localhost:3000` (your Firebase UID syncs automatically).
+5. Join a Google Meet call (`https://meet.google.com/...`) and click the Echo icon to start recording.
 
 ---
 
-##  API & Protocol Reference
+## API & Protocol Reference
 
 ### WebSocket Protocol (`ws://localhost:3001`)
+- `meeting_start`: `{ type, meetingId, tabUrl, userId }`
+- `speaker_update`: `{ type, meetingId, speaker, timestamp }`
+- `audio_chunk`: `{ type, meetingId, timestamp, durationSec, speaker, audio, mimeType }`
+- `screen_frame`: `{ type, meetingId, timestamp, image, mimeType }`
+- `meeting_end`: `{ type, meetingId }`
 
-- **Start Session** (`Extension -> Backend`):
-  ```json
-  {
-    "type": "meeting_start",
-    "meetingId": "echo-1727123456789-a3f2",
-    "tabUrl": "https://meet.google.com/abc-defg-hij",
-    "userId": "firebase_uid_or_anonymous"
-  }
-  ```
-- **Stream Audio Chunk** (`Extension -> Backend`, every 5s):
-  ```json
-  {
-    "type": "audio_chunk",
-    "meetingId": "echo-1727123456789-a3f2",
-    "timestamp": "2026-10-01T18:00:00.000Z",
-    "audio": "<base64_encoded_webm>",
-    "mimeType": "audio/webm;codecs=opus"
-  }
-  ```
-- **End Session** (`Extension -> Backend`):
-  ```json
-  {
-    "type": "meeting_end",
-    "meetingId": "echo-1727123456789-a3f2"
-  }
-  ```
+Server broadcasts `status`, `transcript_update`, `screen_update`, and `ai_update`.
 
 ### REST Endpoints (`http://localhost:8000`)
-
-All REST endpoints accept the `x-user-id` header for tenant isolation:
-
-- `GET /api/meeting`: Returns all meetings belonging to the authenticated user.
-- `GET /api/meeting/{id}`: Returns meeting details, status, and summary.
-- `GET /api/meeting/{id}/transcript`: Returns speaker-labeled transcript segments.
-- `GET /api/meeting/{id}/summary`: Returns structured AI summary, decisions, and action items.
-- `POST /api/meeting/{id}/question`: Ask contextual questions regarding the meeting transcript.
-- `GET /api/metrics`: Aggregated workspace statistics (hours saved, completed tasks, sentiment).
+All user-scoped endpoints accept the `x-user-id` header:
+- `POST /api/meeting/start` / `POST /api/meeting/end/{meeting_id}`
+- `GET /api/meeting` / `GET /api/meeting/{meeting_id}` / `DELETE /api/meeting/{meeting_id}`
+- `GET /api/meeting/{meeting_id}/transcript`
+- `GET /api/meeting/{meeting_id}/summary`
+- `PATCH /api/meeting/{meeting_id}/actions/{action_id}`
+- `POST /api/meeting/{meeting_id}/question` (single-meeting Q&A)
+- `POST /api/meetings/question` / `POST /api/meetings/reindex` (cross-meeting `pgvector` RAG)
+- `GET /api/metrics`
+- `GET /api/calendar/status`, `/auth-url`, `/callback`, `POST /disconnect`, `GET /upcoming`, `POST /api/meeting/{meeting_id}/actions/{action_id}/calendar`
 
 ---
 
-##  License & Privacy
-Echo is designed with privacy at its core:
-- Audio is captured client-side using native Chrome APIs without external third-party bot accounts joining calls.
-- Transcripts and summaries are strictly scoped to the authenticated user ID.
+## Testing & Verification
+
+Run the offline backend test suite (uses an isolated temporary DB with mocked Whisper, PyAnnote, Calendar, and Gemini calls):
+```powershell
+cd backend
+.\venv\Scripts\python.exe -m unittest tests/test_api_and_ws.py -v
+```
+
+Run frontend linting:
+```powershell
+cd frontend
+npm run lint
+```
+
+---
+
+## Privacy & Security
+- **No Meeting Bots**: Captures audio and visible Meet tabs strictly on the user's client via native Chrome APIs (screen capture pauses automatically whenever the Meet tab is not active).
+- **Server-Side Supabase Access**: Tables have Row Level Security (RLS) enabled with `anon`/`authenticated` privileges revoked; only FastAPI accesses Supabase via `SUPABASE_SERVICE_ROLE_KEY`, enforcing per-user isolation on every route.

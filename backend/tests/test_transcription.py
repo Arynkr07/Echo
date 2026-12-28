@@ -1,10 +1,10 @@
 """
 test_transcription.py
 ──────────────────────
-Quick sanity check — loads Whisper and transcribes meeting.wav.
+Quick sanity check — loads Whisper and transcribes processing/meeting.wav.
 
 Run from the backend/ directory:
-    python test_transcription.py
+    python tests/test_transcription.py
 
 If meeting.wav doesn't exist yet:
     cd ../processing
@@ -14,18 +14,18 @@ If meeting.wav doesn't exist yet:
 import sys
 from pathlib import Path
 
-# Resolve audio path relative to this script — works regardless of CWD
-SCRIPT_DIR  = Path(__file__).parent
-AUDIO_FILE  = SCRIPT_DIR.parent / "processing" / "meeting.wav"
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+AUDIO_FILE = BACKEND_DIR.parent / "processing" / "meeting.wav"
 
 if not AUDIO_FILE.exists():
     print(f"[ERROR] Audio file not found: {AUDIO_FILE}")
-    print()
     print("  Fix:  cd processing && python generate_test_audio.py --speech")
     sys.exit(1)
 
-print(f"[test] Using audio file: {AUDIO_FILE}")
-print()
+print(f"[test] Using audio file: {AUDIO_FILE}\n")
 
 from services.transcription import TranscriptionService
 

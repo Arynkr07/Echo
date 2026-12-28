@@ -16,7 +16,7 @@ let audioContext     = null;   // passthrough to speakers
 let isRecording      = false;  // guards against double-starts / stale callbacks
 let currentRecorder  = null;   // reference to the in-flight MediaRecorder
 
-const CHUNK_INTERVAL_MS = 10000;  // 10s chunks — longer = fewer gaps, more context
+const CHUNK_INTERVAL_MS = 6000;   // 6s self-contained chunks for live streaming (<10s latency)
 
 // ── Message listener ──────────────────────────────────────────
 chrome.runtime.onMessage.addListener(async (message, sender, sendResponse) => {
@@ -75,6 +75,7 @@ function scheduleChunk(mimeType) {
 
     const recorder  = new MediaRecorder(activeStream, { mimeType });
     const parts     = [];
+    const startedAt = Date.now();
     currentRecorder = recorder;   // expose for graceful stop
 
     recorder.ondataavailable = (e) => {
@@ -82,6 +83,8 @@ function scheduleChunk(mimeType) {
     };
 
     recorder.onstop = async () => {
+        const durationSec = Math.max(0.5, Number(((Date.now() - startedAt) / 1000).toFixed(2)));
+
         // ① If still recording, arm the next chunk immediately (zero gap)
         if (isRecording) scheduleChunk(mimeType);
 
@@ -92,13 +95,14 @@ function scheduleChunk(mimeType) {
         }
         
         const blob = new Blob(parts, { type: mimeType });
-        console.log('[Offscreen] Chunk ready:', blob.size, 'bytes');
+        console.log('[Offscreen] Chunk ready:', blob.size, 'bytes', `(${durationSec}s)`);
 
         const base64 = await blobToBase64(blob);
         chrome.runtime.sendMessage({
-            type:     'AUDIO_CHUNK',
-            chunk:    base64,
-            mimeType: mimeType,
+            type:        'AUDIO_CHUNK',
+            chunk:       base64,
+            mimeType:    mimeType,
+            durationSec: durationSec,
         }, () => {
             // Unblock stopRecording ONLY AFTER background receives the chunk
             if (recorder._resolveStop) recorder._resolveStop();

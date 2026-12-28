@@ -42,9 +42,9 @@ def _transcript_to_text(transcript: list) -> str:
     return "\n".join(lines)
 
 
-def _call_gemini(prompt: str, retries: int = 3) -> str:
-    """Send a prompt to Gemini and return the text response.
-    Retries up to `retries` times on 503 UNAVAILABLE (server overload)."""
+def _call_gemini(contents, retries: int = 3) -> str:
+    """Send text or multimodal contents to Gemini and return the text response.
+    Retries up to `retries` times on 503 UNAVAILABLE / 429 rate limits."""
     if _client is None:
         raise RuntimeError("Gemini not configured -- set GEMINI_API_KEY in .env")
 
@@ -54,7 +54,7 @@ def _call_gemini(prompt: str, retries: int = 3) -> str:
         try:
             response = _client.models.generate_content(
                 model=GEMINI_MODEL,
-                contents=prompt
+                contents=contents,
             )
             return response.text
         except Exception as e:
@@ -68,6 +68,17 @@ def _call_gemini(prompt: str, retries: int = 3) -> str:
                 raise  # Don't retry on other errors (404, 400, etc.)
 
     raise last_error
+
+
+def _screen_notes_to_text(screen_notes: list | None) -> str:
+    lines = []
+    for note in (screen_notes or []):
+        ts = note.get("timestamp", "00:00")
+        title = (note.get("title") or "Shared Screen").strip()
+        text = (note.get("extracted_text") or "").strip()
+        if text:
+            lines.append(f"[{ts}] {title}: {text}")
+    return "\n".join(lines)
 
 
 def _mock_analysis() -> dict:
@@ -85,27 +96,43 @@ def _mock_analysis() -> dict:
 
 # ─── Public API ───────────────────────────────────────────────────────────────
 
-def analyse_meeting(transcript: list) -> dict:
+def analyse_meeting(
+    transcript: list,
+    attendees: list[str] | None = None,
+    screen_notes: list | None = None,
+) -> dict:
     """
-    Analyse the full transcript and return:
+    Analyse transcript + shared screen OCR context and return:
     {
         "summary":      "...",
         "decisions":    ["...", "..."],
         "action_items": [{"task": "...", "owner": "...", "deadline": "..."}, ...]
     }
     """
-    if not transcript:
+    if not transcript and not screen_notes:
         return {"summary": "No transcript available.", "decisions": [], "action_items": []}
 
     if _client is None:
         return _mock_analysis()
 
-    transcript_text = _transcript_to_text(transcript)
+    transcript_text = _transcript_to_text(transcript) if transcript else "(No spoken transcript captured)"
+    screen_text = _screen_notes_to_text(screen_notes)
+    screen_block = (
+        f"\nSHARED SCREEN OCR CONTEXT:\n{screen_text}\n"
+        if screen_text
+        else ""
+    )
+    attendee_block = (
+        f"\nKNOWN CALENDAR ATTENDEES: {', '.join(attendees)}\n"
+        if attendees
+        else ""
+    )
 
-    prompt = f"""You are an expert meeting analyst. Analyse the following meeting transcript and extract structured information.
-
+    prompt = f"""You are an expert meeting analyst. Analyse the following meeting transcript and shared screen content, and extract structured information.
+{attendee_block}
 TRANSCRIPT:
 {transcript_text}
+{screen_block}
 
 Return ONLY a valid JSON object with exactly these keys:
 {{
@@ -145,16 +172,16 @@ Rules:
         }
 
 
-def answer_question(transcript: list, question: str) -> dict:
+def answer_question(transcript: list, question: str, screen_notes: list | None = None) -> dict:
     """
-    Answer a user's question about the meeting.
+    Answer a user's question about the meeting using transcript and screen OCR context.
     Returns:
     {
         "answer": "...",
         "source": { "speaker": "...", "timestamp": "MM:SS" }  | null
     }
     """
-    if not transcript:
+    if not transcript and not screen_notes:
         return {"answer": "No transcript available for this meeting.", "source": None}
 
     if _client is None:
@@ -163,13 +190,15 @@ def answer_question(transcript: list, question: str) -> dict:
             "source": None
         }
 
-    transcript_text = _transcript_to_text(transcript)
+    transcript_text = _transcript_to_text(transcript) if transcript else "(No spoken transcript)"
+    screen_text = _screen_notes_to_text(screen_notes)
+    screen_block = f"\nSHARED SCREEN OCR CONTEXT:\n{screen_text}\n" if screen_text else ""
 
-    prompt = f"""You are an expert meeting assistant. Answer the user's question using ONLY information from the meeting transcript below.
+    prompt = f"""You are an expert meeting assistant. Answer the user's question using ONLY information from the meeting transcript and shared screen notes below.
 
 TRANSCRIPT:
 {transcript_text}
-
+{screen_block}
 QUESTION: {question}
 
 Return ONLY a valid JSON object:

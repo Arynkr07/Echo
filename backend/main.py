@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from routes.calendar import router as calendar_router
 from routes.meeting import router as meeting_router
 from routes.question import router as question_router
 
@@ -21,6 +22,7 @@ app.add_middleware(
 
 app.include_router(meeting_router)
 app.include_router(question_router)
+app.include_router(calendar_router)
 
 
 @app.get("/")

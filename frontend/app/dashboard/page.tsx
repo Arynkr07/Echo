@@ -12,11 +12,14 @@ import {
   TaskItem,
   DashboardMetrics,
   MeetingSummary,
+  ScreenNote,
   setApiUser,
 } from "@/lib/api";
 import AppShell from "../components/AppShell";
+import AskMeeting from "../components/AskMeeting";
+import CalendarPanel from "../components/CalendarPanel";
 
-type Tab = "summary" | "decisions" | "actions";
+type Tab = "summary" | "decisions" | "actions" | "screen";
 
 export default function EchoDashboard() {
   const router = useRouter();
@@ -28,19 +31,35 @@ export default function EchoDashboard() {
   const [transcript, setTranscript] = useState<TranscriptItem[]>([]);
   const [intelligence, setIntelligence] = useState<MeetingSummary | null>(null);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [screenNotes, setScreenNotes] = useState<ScreenNote[]>([]);
   const [customName, setCustomName] = useState("");
+  const [calendarConnected, setCalendarConnected] = useState(false);
+  const [pushedTaskIds, setPushedTaskIds] = useState<Record<number, string>>({});
 
   const refresh = useCallback(async () => {
     const latest = await api.getLatestMeeting();
     if (!latest) return; // keep whatever is on screen, never blank out
     setDisplayed(latest);
-    const [t, s] = await Promise.all([
-      api.getLiveTranscript(latest.id),
-      api.getMeetingIntelligence(latest.id),
-    ]);
-    setTranscript(t || []);
-    setIntelligence(s || null);
-    setTasks(s?.actions || []);
+    if (latest.status === "active") {
+      const [t, sn] = await Promise.all([
+        api.getLiveTranscript(latest.id),
+        api.getScreenNotes(latest.id),
+      ]);
+      setTranscript(t || []);
+      setScreenNotes(sn || []);
+      setIntelligence(null);
+      setTasks([]);
+    } else {
+      const [t, s, sn] = await Promise.all([
+        api.getLiveTranscript(latest.id),
+        api.getMeetingIntelligence(latest.id),
+        api.getScreenNotes(latest.id),
+      ]);
+      setTranscript(t || []);
+      setIntelligence(s || null);
+      setTasks(s?.actions || []);
+      setScreenNotes(sn || []);
+    }
   }, []);
 
   useEffect(() => {
@@ -78,6 +97,29 @@ export default function EchoDashboard() {
   const handleSignOut = async () => {
     await signOut(auth);
     router.push("/login");
+  };
+
+  const handleToggleTask = async (task: TaskItem) => {
+    if (!displayed) return;
+    const nextDone = !task.done;
+    setTasks((p) => api.toggleTaskStatus(p, task.id));
+    const ok = await api.updateTaskStatus(displayed.id, task.id, nextDone);
+    if (!ok) {
+      setTasks((p) => api.toggleTaskStatus(p, task.id));
+    } else {
+      api.getDashboardMetrics().then(setMetrics);
+    }
+  };
+
+  const handlePushCalendar = async (e: React.MouseEvent, task: TaskItem) => {
+    e.stopPropagation();
+    if (!displayed) return;
+    const res = await api.pushActionToCalendar(displayed.id, task.id);
+    if (res.error) {
+      alert(res.error);
+    } else {
+      setPushedTaskIds((prev) => ({ ...prev, [task.id]: res.html_link || "added" }));
+    }
   };
 
   const name = customName || user?.displayName || user?.email?.split("@")[0] || "Member";
@@ -125,7 +167,7 @@ export default function EchoDashboard() {
             </div>
             {displayed && (
               <p style={{ color: "var(--mute)", fontSize: ".85rem", margin: "0 0 10px" }}>
-                {displayed.id} · {new Date(displayed.started_at).toLocaleString()}
+                {displayed.title || displayed.id} · {new Date(displayed.started_at).toLocaleString()}
               </p>
             )}
             <div className="ec-scroll">
@@ -155,9 +197,15 @@ export default function EchoDashboard() {
               <span>Meeting notes</span>
             </div>
             <div className="ec-tabs">
-              {(["summary", "decisions", "actions"] as Tab[]).map((t) => (
+              {(["summary", "decisions", "actions", "screen"] as Tab[]).map((t) => (
                 <button key={t} type="button" className={`ec-tab ${tab === t ? "on" : ""}`} onClick={() => setTab(t)}>
-                  {t === "summary" ? "Summary" : t === "decisions" ? "Decisions" : "Actions"}
+                  {t === "summary"
+                    ? "Summary"
+                    : t === "decisions"
+                    ? "Decisions"
+                    : t === "actions"
+                    ? "Actions"
+                    : `Screen OCR (${screenNotes.length})`}
                 </button>
               ))}
             </div>
@@ -183,20 +231,61 @@ export default function EchoDashboard() {
                   <div
                     key={t.id}
                     className={`ec-task ${t.done ? "done" : ""}`}
-                    onClick={() => setTasks((p) => api.toggleTaskStatus(p, t.id))}
+                    onClick={() => handleToggleTask(t)}
                   >
                     <span className="ec-box">{t.done ? "✓" : ""}</span>
-                    <div>
+                    <div style={{ flex: 1 }}>
                       <p>{t.title}</p>
                       <small>{t.owner || "Unassigned"} · {t.due || "No date"}</small>
                     </div>
+                    {calendarConnected && (
+                      pushedTaskIds[t.id] ? (
+                        <a
+                          href={pushedTaskIds[t.id] === "added" ? undefined : pushedTaskIds[t.id]}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="ec-src-pill"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          Added ✓
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          className="ec-src-pill"
+                          onClick={(e) => handlePushCalendar(e, t)}
+                        >
+                          + Cal
+                        </button>
+                      )
+                    )}
                   </div>
                 ))
               ) : (
                 <p className="ec-empty">No action items extracted yet.</p>
               ))}
+            {tab === "screen" &&
+              (screenNotes.length ? (
+                <div className="ec-scroll">
+                  {screenNotes.map((n, i) => (
+                    <div className="ec-out b" key={i}>
+                      <b>{n.title || "Shared Screen"}</b> · <small>{n.timestamp}</small>
+                      <div style={{ marginTop: 4, whiteSpace: "pre-wrap" }}>{n.extracted_text}</div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="ec-empty">No shared slides, code, or documents captured on screen yet.</p>
+              ))}
           </section>
         </div>
+
+        <AskMeeting
+          meetingId={displayed?.id ?? null}
+          hasTranscript={transcript.length > 0 || screenNotes.length > 0}
+        />
+
+        <CalendarPanel onStatusChange={setCalendarConnected} />
       </main>
     </AppShell>
   );

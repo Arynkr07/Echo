@@ -1,32 +1,31 @@
+"""Quick connectivity check for the extension WebSocket server on port 3001."""
 import asyncio
+import json
+import time
 import websockets
 
 
 async def test():
+    meeting_id = f"test-ws-{int(time.time())}"
+    uri = "ws://localhost:3001"
 
-    meeting_id = "test-meeting-123"
+    async with websockets.connect(uri) as ws:
+        print(f"Connected to {uri}")
 
-    uri = f"ws://127.0.0.1:8000/ws/meeting/{meeting_id}"
+        await ws.send(json.dumps({
+            "type": "meeting_start",
+            "meetingId": meeting_id,
+            "tabUrl": "https://meet.google.com/abc-defg-hij",
+            "userId": "anonymous",
+        }))
+        print("Server:", await ws.recv())
 
-    async with websockets.connect(uri) as websocket:
-
-        print("Connected to backend")
-
-        # Test text message
-        await websocket.send("Hello from backend test")
-
-        response = await websocket.recv()
-
-        print("Server:", response)
-
-        # Fake audio data
-        fake_audio = b"1234567890"
-
-        await websocket.send(fake_audio)
-
-        response = await websocket.recv()
-
-        print("Server:", response)
+        await ws.send(json.dumps({
+            "type": "meeting_end",
+            "meetingId": meeting_id,
+        }))
+        print("Server:", await ws.recv())
 
 
-asyncio.run(test())
+if __name__ == "__main__":
+    asyncio.run(test())

@@ -8,6 +8,7 @@ Fallback to local whisper if GROQ_API_KEY is not configured.
 
 import os
 import subprocess
+import wave
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -131,9 +132,10 @@ class TranscriptionService:
             "segments": segments
         }
 
-    def transcribe_webm(self, webm_path: str) -> dict:
+    def transcribe_webm(self, webm_path: str, append_to_wav: wave.Wave_write | None = None) -> dict:
         """
-        Converts the WebM file to clean WAV using bundled FFmpeg, then sends to Groq.
+        Converts the WebM file to clean 16kHz mono WAV using bundled FFmpeg,
+        optionally appends its PCM frames to a session WAV writer, and sends to Groq.
         """
         webm_path = Path(webm_path)
         if not webm_path.exists():
@@ -142,7 +144,25 @@ class TranscriptionService:
         wav_path = webm_path.with_suffix(".wav")
         try:
             self._convert_to_wav(str(webm_path), str(wav_path))
-            return self.transcribe(str(wav_path))
+            wav_duration = 0.0
+            with wave.open(str(wav_path), "rb") as wf:
+                nframes = wf.getnframes()
+                rate = wf.getframerate()
+                if rate > 0:
+                    wav_duration = round(nframes / float(rate), 3)
+                if (
+                    append_to_wav is not None
+                    and nframes > 0
+                    and wf.getnchannels() == 1
+                    and wf.getsampwidth() == 2
+                    and rate == 16000
+                ):
+                    append_to_wav.writeframes(wf.readframes(nframes))
+
+            result = self.transcribe(str(wav_path))
+            if wav_duration > 0:
+                result["duration"] = wav_duration
+            return result
         except Exception as e:
             print(f"[TranscriptionService] Decoding failed: {e}")
             return {
